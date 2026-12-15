@@ -110,5 +110,3 @@ Speaker/
 ├─ target/         构建产物目录（不进版本库）
 └─ README.md       本文件
 ```
-
-依赖的 `windows` crate 固定在 0.54：本机是 MinGW 工具链，新版 windows-rs 需要现场生成导入库，而这台机器的 `dlltool` 缺汇编器，无法完成。日后若安装 Visual Studio Build Tools 并切到 MSVC，可以再升级（API 有差异，需要相应调整）。
