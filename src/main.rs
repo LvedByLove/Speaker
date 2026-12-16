@@ -18,7 +18,7 @@ use std::ffi::c_void;
 use std::mem::{ManuallyDrop, size_of};
 use std::ptr::null_mut;
 
-use windows::core::{IInspectable, Interface, IUnknown, PCWSTR, Result, w};
+use windows::core::{HSTRING, IInspectable, Interface, IUnknown, PCWSTR, Result, w};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
@@ -80,7 +80,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowRect, HICON, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
     IDI_APPLICATION, ICONINFO, IsWindow, KillTimer,
-    LoadCursorW, LoadIconW, MONITORINFOF_PRIMARY, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    LoadCursorW, LoadIconW, MONITORINFOF_PRIMARY, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
     SetWindowPos, ShowWindow, SIZE_MINIMIZED, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_MINIMIZE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD,
@@ -124,6 +124,8 @@ thread_local! {
     static APPS: RefCell<Vec<App>> = RefCell::new(Vec::new());
     /// 新建镜像窗口需要的显示器信息：窗口可能随时从托盘新建，不能靠 main 里的局部变量。
     static SETUP: RefCell<Option<Setup>> = RefCell::new(None);
+    /// 启动时枚举到的全部显示器，供窗口里的"显示器"切换菜单列出。
+    static MONITORS: RefCell<Vec<Monitor>> = RefCell::new(Vec::new());
 }
 
 #[derive(Clone)]
@@ -181,6 +183,7 @@ fn main() -> Result<()> {
     let setup = Setup { target: target.clone(), primary: primary.clone(), borderless };
     open_window(&setup)?;
     SETUP.with(|cell| *cell.borrow_mut() = Some(setup));
+    MONITORS.with(|cell| *cell.borrow_mut() = monitors);
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     unsafe {
@@ -214,10 +217,40 @@ fn start_capture(hwnd: HWND, setup: &Setup, title_base: String) -> Result<()> {
         SetTimer(hwnd, HINT_TIMER, HINT_MS, None);
     }
     let renderer = Renderer::new(hwnd)?;
+    let (pool, session, item) = attach_capture(hwnd, &renderer, &setup.target, setup.borderless)?;
 
-    // 按显示器创建采集项，再建帧池与会话。
+    APPS.with(|cell| {
+        cell.borrow_mut().push(App {
+            renderer,
+            pool,
+            session,
+            _item: item,
+            monitor: setup.target.clone(),
+            borderless: setup.borderless,
+            title_base,
+            ui: UiState {
+                toolbar: true,
+                hover: None,
+                fullscreen: false,
+                topmost: true,
+                cursor: true,
+            },
+            restore_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        });
+    });
+    Ok(())
+}
+
+/// 按显示器创建采集项、帧池与会话，并绑定 FrameArrived 回调。
+/// 切换镜像目标时复用这段，旧的会话在调用方替换时自动停止。
+fn attach_capture(
+    hwnd: HWND,
+    renderer: &Renderer,
+    monitor: &Monitor,
+    borderless: bool,
+) -> Result<(Direct3D11CaptureFramePool, GraphicsCaptureSession, GraphicsCaptureItem)> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(setup.target.handle) }?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }?;
     let pool = Direct3D11CaptureFramePool::Create(
         &renderer.winrt_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -227,7 +260,7 @@ fn start_capture(hwnd: HWND, setup: &Setup, title_base: String) -> Result<()> {
     let session = pool.CreateCaptureSession(&item)?;
     // 默认采集光标：演讲时需要看到投影屏上的指针位置。按 F10 可以关掉。
     session.SetIsCursorCaptureEnabled(true)?;
-    if setup.borderless {
+    if borderless {
         session.SetIsBorderRequired(false)?;
     }
     session.StartCapture()?;
@@ -243,24 +276,7 @@ fn start_capture(hwnd: HWND, setup: &Setup, title_base: String) -> Result<()> {
     });
     pool.FrameArrived(&handler)?;
 
-    APPS.with(|cell| {
-        cell.borrow_mut().push(App {
-            renderer,
-            pool,
-            session,
-            _item: item,
-            title_base,
-            ui: UiState {
-                toolbar: true,
-                hover: None,
-                fullscreen: false,
-                topmost: true,
-                cursor: true,
-            },
-            restore_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        });
-    });
-    Ok(())
+    Ok((pool, session, item))
 }
 
 /// 从托盘新建镜像窗口，镜像的还是启动时选定的屏幕。
@@ -287,6 +303,15 @@ fn quit_app(tray: HWND) {
 fn fail(message: &str) -> ! {
     eprintln!("错误: {message}");
     std::process::exit(1);
+}
+
+/// TEMP-VERIFY: 临时诊断日志，验证完删除
+fn dbg_log(s: &str) {
+    use std::io::Write;
+    let path = r"C:\Users\lvedbylove\AppData\Local\Temp\speaker_log.txt";
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{s}");
+    }
 }
 
 #[derive(Clone)]
@@ -845,6 +870,9 @@ struct App {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
+    /// 当前正在镜像的显示器。
+    monitor: Monitor,
+    borderless: bool,
     title_base: String,
     ui: UiState,
     /// 进入全屏前的窗口位置，退出时原样还原。
@@ -856,11 +884,19 @@ enum Tool {
     Fullscreen,
     Topmost,
     Cursor,
+    Monitor,
     Minimize,
     Close,
 }
 
-const TOOLS: [Tool; 5] = [Tool::Fullscreen, Tool::Topmost, Tool::Cursor, Tool::Minimize, Tool::Close];
+const TOOLS: [Tool; 6] = [
+    Tool::Fullscreen,
+    Tool::Topmost,
+    Tool::Cursor,
+    Tool::Monitor,
+    Tool::Minimize,
+    Tool::Close,
+];
 
 impl Tool {
     fn label(self) -> &'static str {
@@ -868,6 +904,7 @@ impl Tool {
             Tool::Fullscreen => "全屏 F11",
             Tool::Topmost => "置顶 F9",
             Tool::Cursor => "光标 F10",
+            Tool::Monitor => "显示器",
             Tool::Minimize => "最小化",
             Tool::Close => "关闭窗口",
         }
@@ -878,7 +915,7 @@ impl Tool {
             Tool::Fullscreen => ui.fullscreen,
             Tool::Topmost => ui.topmost,
             Tool::Cursor => ui.cursor,
-            Tool::Minimize | Tool::Close => false,
+            Tool::Monitor | Tool::Minimize | Tool::Close => false,
         }
     }
 }
@@ -1021,6 +1058,7 @@ impl App {
             Tool::Fullscreen => report(self.set_fullscreen(!self.ui.fullscreen)),
             Tool::Topmost => self.set_topmost(!self.ui.topmost),
             Tool::Cursor => self.set_cursor(!self.ui.cursor),
+            Tool::Monitor => self.show_monitor_menu(),
             Tool::Minimize => unsafe {
                 ShowWindow(self.renderer.hwnd, SW_MINIMIZE);
             },
@@ -1094,6 +1132,92 @@ impl App {
         }
         self.ui.cursor = enable;
         self.redraw();
+    }
+
+    /// 点击"显示器"按钮弹出菜单，列出所有显示器，选中后切换当前窗口的镜像目标。
+    fn show_monitor_menu(&mut self) {
+        dbg_log(&format!("show_monitor_menu called, toolbar={}", self.ui.toolbar));
+        let hwnd = self.renderer.hwnd;
+        let current = self.monitor.handle;
+
+        let command = MONITORS.with(|cell| {
+            let monitors = cell.borrow();
+            dbg_log(&format!("monitors count={}", monitors.len()));
+            unsafe {
+                let Ok(menu) = CreatePopupMenu() else {
+                    dbg_log("CreatePopupMenu failed");
+                    return 0;
+                };
+                for (index, monitor) in monitors.iter().enumerate() {
+                    let (w, h) = monitor.size();
+                    let role = if monitor.primary { "主屏" } else { "扩展屏" };
+                    let text = HSTRING::from(format!("[{index}] {} {w}x{h}（{role}）", monitor.device));
+                    let flags = if monitor.handle == current {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    // 命令号 = 序号 + 1，0 留给"取消"。
+                    let ok = AppendMenuW(menu, flags, index + 1, &text).is_ok();
+                    dbg_log(&format!("append[{index}] ok={ok}"));
+                }
+
+                let mut point = POINT { x: 0, y: 0 };
+                let _ = GetCursorPos(&mut point);
+                dbg_log(&format!("cursor=({},{})", point.x, point.y));
+                // 先把窗口提到前台，菜单才能在点别处时正常关闭。
+                SetForegroundWindow(hwnd);
+                let command = TrackPopupMenu(
+                    menu,
+                    TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                    point.x,
+                    point.y,
+                    0,
+                    hwnd,
+                    None,
+                );
+                dbg_log(&format!("trackpopup returned {}", command.0));
+                let _ = DestroyMenu(menu);
+                command.0 as usize
+            }
+        });
+
+        dbg_log(&format!("final command={command}"));
+        if command == 0 {
+            return;
+        }
+        let target = MONITORS.with(|cell| cell.borrow().get(command - 1).cloned());
+        if let Some(target) = target {
+            self.switch_monitor(&target);
+        }
+    }
+
+    /// 把当前窗口的镜像目标切到另一块显示器。
+    fn switch_monitor(&mut self, monitor: &Monitor) {
+        dbg_log(&format!("switch_monitor to {}", monitor.device));
+        if monitor.handle == self.monitor.handle {
+            dbg_log("already on this monitor, return");
+            return;
+        }
+        match attach_capture(self.renderer.hwnd, &self.renderer, monitor, self.borderless) {
+            Ok((pool, session, item)) => {
+                dbg_log("attach_capture ok");
+                // 旧会话在下面赋值时被替换，采集随之停止。
+                self.pool = pool;
+                self.session = session;
+                self._item = item;
+                self.monitor = monitor.clone();
+                let (w, h) = monitor.size();
+                self.title_base = format!("Speaker 镜像 - {} {w}x{h}（只读）", monitor.device);
+                // 新会话默认开光标，这里按当前开关状态校正一次。
+                let _ = self.session.SetIsCursorCaptureEnabled(self.ui.cursor);
+                if let Err(error) = self.renderer.resize() {
+                    eprintln!("调整渲染目标失败: {error}");
+                }
+                self.redraw();
+            }
+            Err(error) => dbg_log(&format!("attach_capture failed: {error}")),
+        }
     }
 
     /// 切换全屏：铺满窗口当前所在的屏幕，并保持置顶。
