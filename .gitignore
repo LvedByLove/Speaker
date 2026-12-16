@@ -1,6 +1,9 @@
 # Cargo 构建产物（约 1.5 GB，可由 cargo 重新生成）
 /target/
 
+# 打包输出
+/dist/
+
 # 编辑器 / 截图工具的临时目录
 /.screenshots/
 
