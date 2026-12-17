@@ -130,6 +130,8 @@ thread_local! {
     static SETUP: RefCell<Option<Setup>> = RefCell::new(None);
     /// 启动时枚举到的全部显示器，供窗口里的"显示器"切换菜单列出。
     static MONITORS: RefCell<Vec<Monitor>> = RefCell::new(Vec::new());
+    /// 启动时枚举到的全部显示器，供窗口里的"显示器"切换菜单列出。
+    static MONITORS: RefCell<Vec<Monitor>> = RefCell::new(Vec::new());
 }
 
 #[derive(Clone)]
@@ -187,6 +189,7 @@ fn main() -> Result<()> {
     let setup = Setup { target: target.clone(), primary: primary.clone(), borderless };
     open_window(&setup)?;
     SETUP.with(|cell| *cell.borrow_mut() = Some(setup));
+    MONITORS.with(|cell| *cell.borrow_mut() = monitors);
     MONITORS.with(|cell| *cell.borrow_mut() = monitors);
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -259,6 +262,7 @@ fn attach_capture(
 ) -> Result<Capture> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }?;
     let pool = Direct3D11CaptureFramePool::Create(
         &renderer.winrt_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -268,6 +272,7 @@ fn attach_capture(
     let session = pool.CreateCaptureSession(&item)?;
     // 默认采集光标：演讲时需要看到投影屏上的指针位置。按 F10 可以关掉。
     session.SetIsCursorCaptureEnabled(true)?;
+    if borderless {
     if borderless {
         session.SetIsBorderRequired(false)?;
     }
@@ -312,6 +317,15 @@ fn fail(message: &str) -> ! {
     eprintln!("错误: {message}");
     message_box(&format!("启动失败：{message}"), MB_OK | MB_ICONERROR);
     std::process::exit(1);
+}
+
+/// TEMP-VERIFY: 临时诊断日志，验证完删除
+fn dbg_log(s: &str) {
+    use std::io::Write;
+    let path = r"C:\Users\lvedbylove\AppData\Local\Temp\speaker_log.txt";
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{s}");
+    }
 }
 
 #[derive(Clone)]
@@ -861,10 +875,19 @@ enum Tool {
     Topmost,
     Cursor,
     Monitor,
+    Monitor,
     Minimize,
     Close,
 }
 
+const TOOLS: [Tool; 6] = [
+    Tool::Fullscreen,
+    Tool::Topmost,
+    Tool::Cursor,
+    Tool::Monitor,
+    Tool::Minimize,
+    Tool::Close,
+];
 const TOOLS: [Tool; 6] = [
     Tool::Fullscreen,
     Tool::Topmost,
@@ -880,6 +903,7 @@ impl Tool {
             Tool::Fullscreen => "全屏 F11",
             Tool::Topmost => "置顶 F9",
             Tool::Cursor => "光标 F10",
+            Tool::Monitor => "显示器",
             Tool::Monitor => "显示器",
             Tool::Minimize => "最小化",
             Tool::Close => "关闭窗口",
@@ -901,6 +925,7 @@ impl Tool {
             Tool::Fullscreen => ui.fullscreen,
             Tool::Topmost => ui.topmost,
             Tool::Cursor => ui.cursor,
+            Tool::Monitor | Tool::Minimize | Tool::Close => false,
             Tool::Monitor | Tool::Minimize | Tool::Close => false,
         }
     }
@@ -1072,6 +1097,7 @@ impl App {
             Tool::Fullscreen => report(self.set_fullscreen(!self.ui.fullscreen)),
             Tool::Topmost => self.set_topmost(!self.ui.topmost),
             Tool::Cursor => self.set_cursor(!self.ui.cursor),
+            Tool::Monitor => self.show_monitor_menu(),
             Tool::Monitor => self.show_monitor_menu(),
             Tool::Minimize => unsafe {
                 ShowWindow(self.renderer.hwnd, SW_MINIMIZE);
