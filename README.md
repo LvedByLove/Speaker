@@ -38,13 +38,8 @@
 源码仓库里不含可执行文件（`target/` 不进版本库），编译好的单文件程序放在 GitHub Releases：
 <https://github.com/LvedByLove/Speaker/releases>
 
-下载 `speaker-<版本>-win-x64.zip` 解压，双击 `speaker.exe` 即可运行，不需要装 Rust。exe 是单文件，拷到任何目录都能用。
+下载 `speaker_v0.1.1.exe` 解压，双击 `speaker_v0.1.1.exe` 即可运行，不需要装 Rust。exe 是单文件，拷到任何目录都能用。
 
-要知道自己的显示器序号（尤其是只有一块屏、想镜像主屏时），在解压目录里用 PowerShell 或 CMD 启动并指定序号：
-
-```
-.\speaker.exe 0
-```
 
 **方式二：从源码编译**
 
