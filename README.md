@@ -100,6 +100,37 @@ cargo run --release -- 0
 - 全屏时窗口固定置顶，避免被任务栏盖住。
 - 多个镜像窗口各自独立采集同一块屏幕。
 
+## 重新构建
+
+仓库里只有源码，没有任何可执行文件，直接从 GitHub 下载（`git clone` 或 Download ZIP 解压）后要自己编译一次。
+
+**1. 装 Rust**
+
+到 <https://rustup.rs> 下载 rustup 安装，装完开新的终端确认：
+
+```
+rustc -V
+cargo -V
+```
+
+版本要 **1.85 或更高**（项目用的是 Rust 2024 edition）。
+
+Windows 上用默认的 MSVC 工具链的话，还需要 Microsoft C++ 生成工具（安装 rustup 时会提示装 Visual Studio Build Tools）；本仓库的开发机用的是 GNU 工具链（`stable-x86_64-pc-windows-gnu`），不需要额外装 VS，`rustup toolchain install stable-x86_64-pc-windows-gnu` + `rustup default stable-x86_64-pc-windows-gnu` 即可。
+
+**2. 编译**
+
+在仓库根目录（有 `Cargo.toml` 的那一层）执行：
+
+```
+cargo build --release
+```
+
+首次编译要下载依赖，产物是 `target\release\speaker.exe`，单个 exe 可执行，拷到别的目录也能直接跑。之后 `cargo run --release` 只要源码没改就不会重新编译。
+
+**3. 运行**
+
+见上面"启动"一节。注意程序是 GUI 子系统程序，没有控制台，`cargo run` 时终端看不到任何打印（显示器列表、报错都在系统消息框里，或者重定向才看得到：`cargo run --release -- 0 > log.txt`）。
+
 ## 目录结构
 
 ```

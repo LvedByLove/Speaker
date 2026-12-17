@@ -130,8 +130,9 @@ thread_local! {
     static SETUP: RefCell<Option<Setup>> = RefCell::new(None);
     /// 启动时枚举到的全部显示器，供窗口里的"显示器"切换菜单列出。
     static MONITORS: RefCell<Vec<Monitor>> = RefCell::new(Vec::new());
-    /// 启动时枚举到的全部显示器，供窗口里的"显示器"切换菜单列出。
-    static MONITORS: RefCell<Vec<Monitor>> = RefCell::new(Vec::new());
+    /// App 正被别的消息借用时收到的帧通知（菜单、拖动等嵌套消息循环里）。
+    /// 这些帧不取走就会一直占着帧池的缓冲，采集随之彻底停摆，所以先记下来，借用结束后补发。
+    static PENDING_FRAMES: RefCell<Vec<HWND>> = RefCell::new(Vec::new());
 }
 
 #[derive(Clone)]
@@ -189,7 +190,6 @@ fn main() -> Result<()> {
     let setup = Setup { target: target.clone(), primary: primary.clone(), borderless };
     open_window(&setup)?;
     SETUP.with(|cell| *cell.borrow_mut() = Some(setup));
-    MONITORS.with(|cell| *cell.borrow_mut() = monitors);
     MONITORS.with(|cell| *cell.borrow_mut() = monitors);
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -262,7 +262,6 @@ fn attach_capture(
 ) -> Result<Capture> {
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
     let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor.handle) }?;
     let pool = Direct3D11CaptureFramePool::Create(
         &renderer.winrt_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -272,7 +271,6 @@ fn attach_capture(
     let session = pool.CreateCaptureSession(&item)?;
     // 默认采集光标：演讲时需要看到投影屏上的指针位置。按 F10 可以关掉。
     session.SetIsCursorCaptureEnabled(true)?;
-    if borderless {
     if borderless {
         session.SetIsBorderRequired(false)?;
     }
@@ -638,11 +636,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 LRESULT(0)
             }
             WM_FRAME_ARRIVED => {
-                with_window(hwnd, |app| {
+                let handled = with_window(hwnd, |app| {
                     if let Err(error) = app.on_frame() {
                         eprintln!("取帧失败: {error}");
                     }
                 });
+                if handled.is_none() {
+                    mark_pending_frame(hwnd);
+                }
                 LRESULT(0)
             }
             // 快捷键只用功能键：字母键会被输入法截走，焦点在窗口上时也收不到。
@@ -837,6 +838,33 @@ fn with_window<R>(hwnd: HWND, f: impl FnOnce(&mut App) -> R) -> Option<R> {
         }
         Some(result)
     })
+    .inspect(|_| replay_pending_frame(hwnd))
+}
+
+/// 记下一条因为 App 被借用而没处理成的帧通知。
+fn mark_pending_frame(hwnd: HWND) {
+    if !unsafe { IsWindow(hwnd) }.as_bool() {
+        return;
+    }
+    PENDING_FRAMES.with(|cell| {
+        let mut pending = cell.borrow_mut();
+        if !pending.contains(&hwnd) {
+            pending.push(hwnd);
+        }
+    });
+}
+
+/// App 归还之后再补发一次帧通知，让被菜单/拖动挡掉的帧有机会被取走。
+fn replay_pending_frame(hwnd: HWND) {
+    let pending = PENDING_FRAMES.with(|cell| {
+        let mut pending = cell.borrow_mut();
+        pending.iter().position(|item| *item == hwnd).map(|index| pending.swap_remove(index))
+    });
+    if pending.is_some() && unsafe { IsWindow(hwnd) }.as_bool() {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_FRAME_ARRIVED, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// 窗口销毁时把它的 App 从列表里拿掉，渲染器和采集会话随之释放。
@@ -875,19 +903,10 @@ enum Tool {
     Topmost,
     Cursor,
     Monitor,
-    Monitor,
     Minimize,
     Close,
 }
 
-const TOOLS: [Tool; 6] = [
-    Tool::Fullscreen,
-    Tool::Topmost,
-    Tool::Cursor,
-    Tool::Monitor,
-    Tool::Minimize,
-    Tool::Close,
-];
 const TOOLS: [Tool; 6] = [
     Tool::Fullscreen,
     Tool::Topmost,
@@ -903,7 +922,6 @@ impl Tool {
             Tool::Fullscreen => "全屏 F11",
             Tool::Topmost => "置顶 F9",
             Tool::Cursor => "光标 F10",
-            Tool::Monitor => "显示器",
             Tool::Monitor => "显示器",
             Tool::Minimize => "最小化",
             Tool::Close => "关闭窗口",
@@ -925,7 +943,6 @@ impl Tool {
             Tool::Fullscreen => ui.fullscreen,
             Tool::Topmost => ui.topmost,
             Tool::Cursor => ui.cursor,
-            Tool::Monitor | Tool::Minimize | Tool::Close => false,
             Tool::Monitor | Tool::Minimize | Tool::Close => false,
         }
     }
@@ -1007,10 +1024,22 @@ impl App {
             return Ok(());
         };
 
-        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-        let source: ID3D11Texture2D = unsafe { access.GetInterface() }?;
-        let mut desc: D3D11_TEXTURE2D_DESC = unsafe { std::mem::zeroed() };
-        unsafe { source.GetDesc(&mut desc) };
+        // 取表面失败时也要把这帧关掉：WinRT 的帧不还回去，帧池的缓冲会被它一直占着，
+        // 攒满两个缓冲之后 FrameArrived 就再也不会来了，画面会永久停住。
+        let surface = (|| -> Result<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC)> {
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            let source: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+            let mut desc: D3D11_TEXTURE2D_DESC = unsafe { std::mem::zeroed() };
+            unsafe { source.GetDesc(&mut desc) };
+            Ok((source, desc))
+        })();
+        let (source, desc) = match surface {
+            Ok(surface) => surface,
+            Err(error) => {
+                let _ = frame.Close();
+                return Err(error);
+            }
+        };
 
         // 直接画采集纹理，不再整帧拷一份：拷贝每帧要搬一整屏像素，是本程序最大的 GPU 开销。
         // 代价是必须一直持有这一帧（帧池才知道这块缓冲还在用），下一帧到达时再关掉旧的。
@@ -1097,7 +1126,6 @@ impl App {
             Tool::Fullscreen => report(self.set_fullscreen(!self.ui.fullscreen)),
             Tool::Topmost => self.set_topmost(!self.ui.topmost),
             Tool::Cursor => self.set_cursor(!self.ui.cursor),
-            Tool::Monitor => self.show_monitor_menu(),
             Tool::Monitor => self.show_monitor_menu(),
             Tool::Minimize => unsafe {
                 ShowWindow(self.renderer.hwnd, SW_MINIMIZE);
