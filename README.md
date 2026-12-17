@@ -33,7 +33,22 @@
 
 ## 启动
 
-仓库里不含可执行文件，克隆后先构建一次（见文末"重新构建"），然后：
+**方式一：下载现成的 exe**
+
+源码仓库里不含可执行文件（`target/` 不进版本库），编译好的单文件程序放在 GitHub Releases：
+<https://github.com/LvedByLove/Speaker/releases>
+
+下载 `speaker-<版本>-win-x64.zip` 解压，双击 `speaker.exe` 即可运行，不需要装 Rust。exe 是单文件，拷到任何目录都能用。
+
+要知道自己的显示器序号（尤其是只有一块屏、想镜像主屏时），在解压目录里用 PowerShell 或 CMD 启动并指定序号：
+
+```
+.\speaker.exe 0
+```
+
+**方式二：从源码编译**
+
+克隆或下载 ZIP 解压后，先构建一次（见文末"重新构建"），然后：
 
 ```
 cargo run --release
@@ -47,9 +62,18 @@ cargo run --release
 cargo run --release -- 0
 ```
 
-不带参数时自动选第一块非主屏；如果只有一块屏幕又没指定序号，程序会报错退出。
+不带参数时自动选第一块非主屏；只有一块屏幕时会弹窗问要不要改为镜像主屏，选"否"就直接退出。
 
-用 `cargo run` 启动时，终端会先打印显示器列表（序号、设备名、分辨率、是主屏还是扩展屏）和最终镜像的目标。直接双击 exe 启动时没有终端，看不到这些提示。
+程序是 GUI 子系统程序，`cargo run` 时终端不会打印任何内容；显示器列表和报错要么看系统消息框，要么把输出重定向到文件（`cargo run --release -- 0 > log.txt`）才看得到。
+
+## 发布版本
+
+维护者打包和上传的步骤：
+
+1. `cargo build --release` 生成 `target\release\speaker.exe`；
+2. 拷一份到 `dist\`，压缩成 `dist\speaker-<版本>-win-x64.zip`（`dist/` 已在 `.gitignore` 里，不会提交）；
+3. 在仓库的 Releases 页面新建一个 tag（如 `v0.1.0`），把 zip 作为附件上传，说明里写清版本和改动；
+4. 更新本 README 里 Releases 链接对应的版本号（如果需要固定到某个版本）。
 
 ## 操作说明
 
@@ -129,7 +153,7 @@ cargo build --release
 
 **3. 运行**
 
-见上面"启动"一节。注意程序是 GUI 子系统程序，没有控制台，`cargo run` 时终端看不到任何打印（显示器列表、报错都在系统消息框里，或者重定向才看得到：`cargo run --release -- 0 > log.txt`）。
+见上面"启动"一节。
 
 ## 目录结构
 
@@ -139,5 +163,6 @@ Speaker/
 ├─ Cargo.toml      依赖与版本
 ├─ Cargo.lock      锁定的依赖版本
 ├─ target/         构建产物目录（不进版本库）
+├─ dist/           打包输出：exe 和发布用 zip（不进版本库）
 └─ README.md       本文件
 ```
